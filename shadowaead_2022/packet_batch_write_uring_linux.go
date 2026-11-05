@@ -74,18 +74,19 @@ type uringConnectedWriter struct {
 	noGSO   bool
 	closed  bool
 
-	ringFD  int
-	ringMem []byte
-	sqesMem []byte
-	sqHead  *uint32
-	sqTail  *uint32
-	sqMask  uint32
-	sqArray unsafe.Pointer
-	sqes    unsafe.Pointer
-	cqHead  *uint32
-	cqTail  *uint32
-	cqMask  uint32
-	cqes    unsafe.Pointer
+	ringFD    int
+	waitFlags uintptr // uringWaitFlags
+	ringMem   []byte
+	sqesMem   []byte
+	sqHead    *uint32
+	sqTail    *uint32
+	sqMask    uint32
+	sqArray   unsafe.Pointer
+	sqes      unsafe.Pointer
+	cqHead    *uint32
+	cqTail    *uint32
+	cqMask    uint32
+	cqes      unsafe.Pointer
 
 	iovecs   []unix.Iovec
 	messages []unix.Msghdr
@@ -116,6 +117,7 @@ func (w *uringConnectedWriter) setup() error {
 		return os.NewSyscallError("io_uring_setup", errno)
 	}
 	w.ringFD = int(ringFD)
+	w.waitFlags = uringWaitFlags(params.features)
 	if params.features&featSingleMmap == 0 {
 		return E.New("io_uring without SINGLE_MMAP")
 	}
@@ -155,7 +157,7 @@ func (w *uringConnectedWriter) submitAndWait(count int) error {
 	toSubmit := atomic.LoadUint32(w.sqTail) - atomic.LoadUint32(w.sqHead)
 	reaped := 0
 	for reaped < count {
-		_, _, errno := unix.Syscall6(sysIOURingEnter, uintptr(w.ringFD), uintptr(toSubmit), uintptr(count-reaped), enterGetEvents, 0, 0)
+		_, _, errno := unix.Syscall6(sysIOURingEnter, uintptr(w.ringFD), uintptr(toSubmit), uintptr(count-reaped), w.waitFlags, 0, 0)
 		switch errno {
 		case 0, unix.EINTR, unix.EAGAIN, unix.EBUSY:
 		default:

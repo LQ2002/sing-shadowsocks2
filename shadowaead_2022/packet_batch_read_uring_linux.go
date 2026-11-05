@@ -72,6 +72,24 @@ var (
 	udpIOUringCoop    = os.Getenv("SS2_UDP_IOURING_COOP") == "1"
 )
 
+// A task blocked in io_uring_enter with requests in flight is marked in_iowait,
+// and the armed multishot receive is always in flight, so an idle reader counts
+// as waiting on storage. On the phone WALT then treats its idle CPU as busy
+// (sched_io_is_busy): with the screen off and about 2% load the little cluster
+// averaged 2267 MHz, 758 MHz while sing-box was stopped (2026-11-05), and I/O
+// PSI read 80%. Waits therefore pass IORING_ENTER_NO_IOWAIT when the kernel has
+// it; SS2_UDP_IOURING_IOWAIT=1 keeps the kernel default.
+var udpIOUringIOWait = os.Getenv("SS2_UDP_IOURING_IOWAIT") == "1"
+
+// uringWaitFlags returns the io_uring_enter flags for a blocking wait on a ring
+// set up with features; kernels without the feature reject the flag with EINVAL.
+func uringWaitFlags(features uint32) uintptr {
+	if !udpIOUringIOWait && features&featNoIOWait != 0 {
+		return enterGetEvents | enterNoIOWait
+	}
+	return enterGetEvents
+}
+
 const (
 	uringRecvTag     = 1
 	uringBufferGroup = 7
@@ -80,29 +98,31 @@ const (
 	// UDP_GRO: recvmsg_out header + reserved cmsg room + a merged datagram
 	uringGROBufferCount = 8 // power of two
 	uringGROBufferSize  = uringRecvOutSize + groControlSize + groSlotSize
-	uringRecvOutSize = 16   // struct io_uring_recvmsg_out
-	uringSQEntries   = 8
-	uringCQEntries   = 256
-	sysIOURingSetup  = 425
-	sysIOURingEnter  = 426
-	sysIOURingReg    = 427
-	setupCQSize      = 1 << 3
-	setupCoopTaskrun = 1 << 8
-	sqCQOverflow     = 1 << 1
-	featSingleMmap   = 1 << 0
-	enterGetEvents   = 1 << 0
-	opRecvMsg        = 10
-	opAsyncCancel    = 14
-	uringCancelTag   = 2
-	sqeBufferSelect  = 1 << 5
-	recvMultishot    = 1 << 1
-	cqeFBuffer       = 1 << 0
-	cqeFMore         = 1 << 1
-	cqeBufferShift   = 16
-	registerPbufRing = 22
-	unregisterPbuf   = 23
-	offSQRing        = 0
-	offSQEs          = 0x10000000
+	uringRecvOutSize    = 16 // struct io_uring_recvmsg_out
+	uringSQEntries      = 8
+	uringCQEntries      = 256
+	sysIOURingSetup     = 425
+	sysIOURingEnter     = 426
+	sysIOURingReg       = 427
+	setupCQSize         = 1 << 3
+	setupCoopTaskrun    = 1 << 8
+	sqCQOverflow        = 1 << 1
+	featSingleMmap      = 1 << 0
+	enterGetEvents      = 1 << 0
+	enterNoIOWait       = 1 << 7  // IORING_ENTER_NO_IOWAIT
+	featNoIOWait        = 1 << 17 // IORING_FEAT_NO_IOWAIT
+	opRecvMsg           = 10
+	opAsyncCancel       = 14
+	uringCancelTag      = 2
+	sqeBufferSelect     = 1 << 5
+	recvMultishot       = 1 << 1
+	cqeFBuffer          = 1 << 0
+	cqeFMore            = 1 << 1
+	cqeBufferShift      = 16
+	registerPbufRing    = 22
+	unregisterPbuf      = 23
+	offSQRing           = 0
+	offSQEs             = 0x10000000
 )
 
 type uringSQOffsets struct {
@@ -191,7 +211,9 @@ type uringBatchReader struct {
 	cqMask  uint32
 	cqes    unsafe.Pointer
 	sqFlags *uint32
-	bufTail uint16
+	// waitFlags: io_uring_enter flags for a blocking wait (uringWaitFlags)
+	waitFlags uintptr
+	bufTail   uint16
 	// gro: UDP_GRO is on for the socket; bufCount/bufSize are the ring
 	// buffers' (uringBuffer* or uringGROBuffer*), control the cmsg room
 	// reserved in front of each payload
@@ -320,6 +342,7 @@ func (r *uringBatchReader) setup() error {
 		}
 		r.ringRaw = ringRaw
 	}
+	r.waitFlags = uringWaitFlags(params.features)
 	if params.features&featSingleMmap == 0 {
 		return E.New("io_uring without SINGLE_MMAP")
 	}
@@ -423,7 +446,7 @@ func (r *uringBatchReader) enter(wait bool) error {
 	toSubmit := atomic.LoadUint32(r.sqTail) - atomic.LoadUint32(r.sqHead)
 	var minComplete, flags uintptr
 	if wait {
-		minComplete, flags = 1, enterGetEvents
+		minComplete, flags = 1, r.waitFlags
 	}
 	if toSubmit == 0 && !wait {
 		return nil
