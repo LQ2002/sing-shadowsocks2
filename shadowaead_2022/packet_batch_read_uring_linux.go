@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/sagernet/sing/common/buf"
@@ -81,6 +82,14 @@ var (
 // it; SS2_UDP_IOURING_IOWAIT=1 keeps the kernel default.
 var udpIOUringIOWait = os.Getenv("SS2_UDP_IOURING_IOWAIT") == "1"
 
+// SS2_UDP_IOURING_IOWAIT=adaptive (experiment): readers keep the kernel default
+// only while datagrams are flowing, so WALT still raises the frequency for
+// traffic. Such a wait has a timeout because a reader already blocked with
+// in_iowait would otherwise keep it for the whole idle period.
+var udpIOUringAdaptive = os.Getenv("SS2_UDP_IOURING_IOWAIT") == "adaptive"
+
+const uringActiveWait = time.Second
+
 // uringWaitFlags returns the io_uring_enter flags for a blocking wait on a ring
 // set up with features; kernels without the feature reject the flag with EINVAL.
 func uringWaitFlags(features uint32) uintptr {
@@ -109,7 +118,9 @@ const (
 	sqCQOverflow        = 1 << 1
 	featSingleMmap      = 1 << 0
 	enterGetEvents      = 1 << 0
-	enterNoIOWait       = 1 << 7  // IORING_ENTER_NO_IOWAIT
+	enterExtArg         = 1 << 3
+	enterNoIOWait       = 1 << 7 // IORING_ENTER_NO_IOWAIT
+	featExtArg          = 1 << 8
 	featNoIOWait        = 1 << 17 // IORING_FEAT_NO_IOWAIT
 	opRecvMsg           = 10
 	opAsyncCancel       = 14
@@ -165,6 +176,19 @@ type uringCQE struct {
 	flags    uint32
 }
 
+// struct io_uring_getevents_arg
+type uringGeteventsArg struct {
+	sigmask     uint64
+	sigmaskSize uint32
+	minWaitUsec uint32
+	ts          uint64
+}
+
+// struct __kernel_timespec
+type uringTimespec struct {
+	sec, nsec int64
+}
+
 type uringBufRegister struct {
 	ringAddr    uint64
 	ringEntries uint32
@@ -213,7 +237,14 @@ type uringBatchReader struct {
 	sqFlags *uint32
 	// waitFlags: io_uring_enter flags for a blocking wait (uringWaitFlags)
 	waitFlags uintptr
-	bufTail   uint16
+	// adaptive wait: the next wait has a timeout and keeps in_iowait; waitArg
+	// and waitTS stay in this heap object because the kernel reads them through
+	// a plain address
+	adaptive bool
+	active   bool
+	waitArg  uringGeteventsArg
+	waitTS   uringTimespec
+	bufTail  uint16
 	// gro: UDP_GRO is on for the socket; bufCount/bufSize are the ring
 	// buffers' (uringBuffer* or uringGROBuffer*), control the cmsg room
 	// reserved in front of each payload
@@ -343,6 +374,12 @@ func (r *uringBatchReader) setup() error {
 		r.ringRaw = ringRaw
 	}
 	r.waitFlags = uringWaitFlags(params.features)
+	const adaptiveFeatures = featExtArg | featNoIOWait
+	if udpIOUringAdaptive && params.features&adaptiveFeatures == adaptiveFeatures {
+		r.adaptive = true
+		r.waitTS = uringTimespec{sec: int64(uringActiveWait / time.Second)}
+		r.waitArg.ts = uint64(uintptr(unsafe.Pointer(&r.waitTS)))
+	}
 	if params.features&featSingleMmap == 0 {
 		return E.New("io_uring without SINGLE_MMAP")
 	}
@@ -456,9 +493,13 @@ func (r *uringBatchReader) enter(wait bool) error {
 	}
 	for {
 		ringFD := r.ringFD
+		enterFlags, arg, argSize := flags, unsafe.Pointer(nil), uintptr(0)
+		if wait && r.adaptive && r.active {
+			enterFlags, arg, argSize = enterGetEvents|enterExtArg, unsafe.Pointer(&r.waitArg), unsafe.Sizeof(r.waitArg)
+		}
 		r.inEnter = true
 		r.access.Unlock()
-		_, _, errno := unix.Syscall6(sysIOURingEnter, uintptr(ringFD), uintptr(toSubmit), minComplete, flags, 0, 0)
+		_, _, errno := unix.Syscall6(sysIOURingEnter, uintptr(ringFD), uintptr(toSubmit), minComplete, enterFlags, uintptr(arg), argSize)
 		r.access.Lock()
 		r.inEnter = false
 		if r.ringFD < 0 {
@@ -466,11 +507,18 @@ func (r *uringBatchReader) enter(wait bool) error {
 		}
 		switch errno {
 		case 0:
+			if wait {
+				r.active = true
+			}
 			return nil
 		case unix.EINTR, unix.EAGAIN, unix.EBUSY:
 			if !wait {
 				return nil
 			}
+			toSubmit = atomic.LoadUint32(r.sqTail) - atomic.LoadUint32(r.sqHead)
+			continue
+		case unix.ETIME:
+			r.active = false
 			toSubmit = atomic.LoadUint32(r.sqTail) - atomic.LoadUint32(r.sqHead)
 			continue
 		default:
