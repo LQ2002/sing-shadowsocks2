@@ -1,6 +1,7 @@
 package shadowaead_2022
 
 import (
+	"errors"
 	"io"
 	"os"
 	"syscall"
@@ -29,8 +30,9 @@ import (
 // order on one goroutine, so the replay window sees the same sequence as with
 // single reads. A datagram that fails to open (bad tag, replayed packet ID,
 // unknown header) is dropped from the batch; the batch only fails when no
-// datagram in it could be opened, which for a batch of one is the old
-// behaviour.
+// datagram in it could be opened and at least one failed for another reason
+// than a replayed packet ID, which for a batch of one is what the
+// single-packet reads do.
 //
 // The waiter exists only when the client's reader exposes the connected
 // socket with nothing in between that must see the reads
@@ -92,7 +94,7 @@ func (w *clientPacketBatchReadWaiter) WaitReadPackets() (buffers []*buf.Buffer, 
 			destination, openErr := w.conn.readPacket(buffer)
 			if openErr != nil {
 				buffer.Release()
-				if firstErr == nil {
+				if firstErr == nil && !errors.Is(openErr, ErrPacketIdNotUnique) {
 					firstErr = openErr
 				}
 				continue
@@ -107,7 +109,7 @@ func (w *clientPacketBatchReadWaiter) WaitReadPackets() (buffers []*buf.Buffer, 
 		if firstErr != nil {
 			return nil, nil, firstErr
 		}
-		// An empty batch without an error: read again.
+		// An empty batch, or nothing but replayed packets: read again.
 	}
 }
 

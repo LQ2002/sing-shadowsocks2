@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/binary"
+	"errors"
 	"math"
 	mRand "math/rand"
 	"net"
@@ -501,15 +502,24 @@ func (c *clientPacketConn) sealPacket(buffer *buf.Buffer, destination M.Socksadd
 }
 
 func (c *clientPacketConn) ReadPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
-	err = c.reader.ReadBuffer(buffer)
-	for isMessageTooLong(err) {
-		// an ICMP "fragmentation needed" reported on the socket (packet_mtu.go)
+	start := buffer.Start()
+	for {
 		err = c.reader.ReadBuffer(buffer)
+		if isMessageTooLong(err) {
+			// an ICMP "fragmentation needed" reported on the socket (packet_mtu.go)
+			continue
+		}
+		if err != nil {
+			return M.Socksaddr{}, err
+		}
+		destination, err = c.readPacket(buffer)
+		if errors.Is(err, ErrPacketIdNotUnique) {
+			// a duplicated or replayed datagram: drop it, keep the session
+			buffer.Resize(start, 0)
+			continue
+		}
+		return destination, err
 	}
-	if err != nil {
-		return
-	}
-	return c.readPacket(buffer)
 }
 
 func (c *clientPacketConn) readPacket(buffer *buf.Buffer) (destination M.Socksaddr, err error) {
@@ -597,28 +607,6 @@ func (c *clientPacketConn) readPacket(buffer *buf.Buffer) (destination M.Socksad
 		return M.Socksaddr{}, E.Extend(ErrBadTimestamp, "received ", epoch, ", diff ", diff, "s")
 	}
 
-	if sessionId == c.session.remoteSessionId {
-		c.session.window.Add(packetId)
-	} else if sessionId == c.session.lastRemoteSessionId {
-		c.session.lastWindow.Add(packetId)
-		c.session.lastRemoteSeen = now
-	} else {
-		if c.session.remoteSessionId != 0 {
-			if now-c.session.lastRemoteSeen < 60 {
-				return M.Socksaddr{}, ErrTooManyServerSessions
-			} else {
-				c.session.lastRemoteSessionId = c.session.remoteSessionId
-				c.session.lastWindow = c.session.window
-				c.session.lastRemoteSeen = now
-				c.session.lastRemoteCipher = c.session.remoteCipher
-				c.session.window = SlidingWindow{}
-			}
-		}
-		c.session.remoteSessionId = sessionId
-		c.session.remoteCipher = remoteCipher
-		c.session.window.Add(packetId)
-	}
-
 	clientSessionId, err := readUint64(buffer)
 	if err != nil {
 		return M.Socksaddr{}, err
@@ -641,21 +629,55 @@ func (c *clientPacketConn) readPacket(buffer *buf.Buffer) (destination M.Socksad
 	if err != nil {
 		return
 	}
+
+	// Session and replay window only move once the whole header is valid.
+	if sessionId == c.session.remoteSessionId {
+		c.session.window.Add(packetId)
+	} else if sessionId == c.session.lastRemoteSessionId {
+		c.session.lastWindow.Add(packetId)
+		c.session.lastRemoteSeen = now
+	} else {
+		if c.session.remoteSessionId != 0 {
+			if now-c.session.lastRemoteSeen < 60 {
+				return M.Socksaddr{}, ErrTooManyServerSessions
+			} else {
+				c.session.lastRemoteSessionId = c.session.remoteSessionId
+				c.session.lastWindow = c.session.window
+				c.session.lastRemoteSeen = now
+				c.session.lastRemoteCipher = c.session.remoteCipher
+				c.session.window = SlidingWindow{}
+			}
+		}
+		c.session.remoteSessionId = sessionId
+		c.session.remoteCipher = remoteCipher
+		c.session.window.Add(packetId)
+	}
+
 	return destination.Unwrap(), nil
 }
 
 func (c *clientPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
-	n, err = c.reader.Read(p)
-	for isMessageTooLong(err) {
+	var (
+		buffer      *buf.Buffer
+		destination M.Socksaddr
+	)
+	for {
 		n, err = c.reader.Read(p)
-	}
-	if err != nil {
-		return
-	}
-	buffer := buf.As(p[:n])
-	destination, err := c.readPacket(buffer)
-	if err != nil {
-		return 0, nil, err
+		if isMessageTooLong(err) {
+			continue
+		}
+		if err != nil {
+			return
+		}
+		buffer = buf.As(p[:n])
+		destination, err = c.readPacket(buffer)
+		if errors.Is(err, ErrPacketIdNotUnique) {
+			continue
+		}
+		if err != nil {
+			return 0, nil, err
+		}
+		break
 	}
 	if destination.IsFqdn() {
 		addr = destination
