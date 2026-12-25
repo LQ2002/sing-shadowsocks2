@@ -220,7 +220,7 @@ func (c *clientConn) writeRequest(payload []byte) error {
 	}
 	common.Must(binary.Write(variableLengthBuffer, binary.BigEndian, uint16(paddingLen)))
 	if paddingLen > 0 {
-		variableLengthBuffer.Extend(paddingLen)
+		common.Must(variableLengthBuffer.WriteZeroN(paddingLen))
 	}
 	if payloadLen > 0 {
 		common.Must1(variableLengthBuffer.Write(payload[:payloadLen]))
@@ -481,7 +481,7 @@ func (c *clientPacketConn) sealPacket(buffer *buf.Buffer, destination M.Socksadd
 	writeUint16(header, uint16(paddingLen)) // padding length
 
 	if paddingLen > 0 {
-		header.Extend(paddingLen)
+		common.Must(header.WriteZeroN(paddingLen))
 	}
 
 	err := writeSocksaddr(header, destination)
@@ -729,7 +729,7 @@ func (c *clientPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	writeUint16(buffer, uint16(paddingLen)) // padding length
 
 	if paddingLen > 0 {
-		buffer.Extend(paddingLen)
+		common.Must(buffer.WriteZeroN(paddingLen))
 	}
 
 	err = writeSocksaddr(buffer, destination)
